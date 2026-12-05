@@ -1,7 +1,7 @@
 import os
 import sys
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from googleapiclient.discovery import build
 from pymongo import MongoClient
 from dotenv import load_dotenv
@@ -9,6 +9,35 @@ from dotenv import load_dotenv
 def connect_to_mongodb():
     client = MongoClient(os.getenv('MONGODB_URI'))
     return client.snl_tracker
+
+# The site's "newest" sort is {importDate: 1} -- ascending -- see /api/sketches in
+# server.js. The original bulk import stored importDate as a BSON date while this
+# script stores an ISO string, and BSON orders every string before every date, so
+# sketches added here always sort ahead of the bulk import. Among the strings,
+# lexicographic order is chronological order, so a new sketch only needs an
+# importDate below the smallest one already stored. That used to mean editing a
+# hardcoded "years ago" offset by hand before every import.
+RUN_GAP = timedelta(days=1)             # how far below the current minimum a run starts
+WITHIN_RUN_STEP = timedelta(seconds=1)  # keeps one run's sketches in processing order
+FALLBACK_YEARS_AGO = 126                # only used if no string importDate exists yet
+
+
+def get_run_base_import_date(db):
+    """Datetime for this run's first sketch: below every importDate already stored."""
+    doc = db.sketches.find_one(
+        {'importDate': {'$type': 'string'}},
+        sort=[('importDate', 1)],
+        projection={'importDate': 1},
+    )
+
+    if doc:
+        try:
+            return datetime.fromisoformat(doc['importDate']) - RUN_GAP
+        except (TypeError, ValueError):
+            print(f"Could not parse importDate {doc.get('importDate')!r}, using fallback")
+
+    now = datetime.now()
+    return now.replace(year=now.year - FALLBACK_YEARS_AGO)
 
 def get_youtube_client():
     return build('youtube', 'v3', developerKey=os.getenv('YOUTUBE_API_KEY'))
@@ -78,7 +107,12 @@ def check_for_new_sketches():
         youtube = get_youtube_client()
         videos = get_channel_videos(youtube)
 
-        
+        # Videos arrive newest-first, so stepping forward by WITHIN_RUN_STEP per
+        # sketch keeps the newest one sorting first while the whole run stays
+        # below everything already stored.
+        run_base = get_run_base_import_date(db)
+        added_count = 0
+
         for video in videos:
             try:
                 video_id = video['id']
@@ -129,12 +163,13 @@ def check_for_new_sketches():
                     'duration': parse_duration(iso_duration),
                     'viewCount': video['statistics'].get('viewCount', '0'),
                     'channelTitle': "Saturday Night Live",
-                    'importDate': (datetime.now().replace(year=datetime.now().year - 126)).isoformat(),
+                    'importDate': (run_base + added_count * WITHIN_RUN_STEP).isoformat(),
                     'importMethod': 'auto-update'
                 }
                 
                 # Save to database
                 db.sketches.insert_one(video_data)
+                added_count += 1
                 print(f"Added new sketch: {video_data['title']}")
                 
                 # Return success
